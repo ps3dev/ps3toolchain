@@ -6075,6 +6075,18 @@ index 900faa7..7bd0089 100644
  #if !defined(__INSIDE_CYGWIN__)
  int     _EXFUN(ftruncate, (int __fd, off_t __length));
  int     _EXFUN(truncate, (const char *, off_t __length));
+diff --git a/newlib/libc/stdio/open_memstream.c b/newlib/libc/stdio/open_memstream.c
+index a53bdef..2e890fc 100644
+--- a/newlib/libc/stdio/open_memstream.c
++++ b/newlib/libc/stdio/open_memstream.c
+@@ -355,6 +355,7 @@ _DEFUN(internal_open_memstream_r, (ptr, buf, size, wide),
+   c->storage = c;
+   c->pbuf = buf;
+   c->psize = size;
++  c->pos = 0;
+   c->eof = 0;
+   c->saved.w = L'\0';
+   c->wide = (int8_t) wide;
 diff --git a/newlib/libc/sys/configure b/newlib/libc/sys/configure
 index f1635da..875ae25 100755
 --- a/newlib/libc/sys/configure
