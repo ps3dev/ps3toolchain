@@ -10,6 +10,177 @@ index 06a9398e1..7419f7ed6 100644
  
  install-libiberty: installdirs
  	@: $(MAKE); $(unstage)
+diff --git a/gcc/c-family/c-gimplify.cc b/gcc/c-family/c-gimplify.cc
+index ef5c7d919..bc8cc43ec 100644
+--- a/gcc/c-family/c-gimplify.cc
++++ b/gcc/c-family/c-gimplify.cc
+@@ -41,6 +41,8 @@ along with GCC; see the file COPYING3.  If not see
+ #include "c-ubsan.h"
+ #include "tree-nested.h"
+ #include "context.h"
++#include "tree-pass.h"
++#include "internal-fn.h"
+ 
+ /*  The gimplification pass converts the language-dependent trees
+     (ld-trees) emitted by the parser into language-independent trees
+@@ -688,6 +690,27 @@ c_build_bind_expr (location_t loc, tree block, tree body)
+ 
+ /* Gimplification of expression trees.  */
+ 
++/* Whether the target has an instruction for the fused multiply-add FN.  */
++
++static bool
++fma_supported_p (enum internal_fn fn, tree type)
++{
++  return direct_internal_fn_supported_p (fn, type, OPTIMIZE_FOR_BOTH);
++}
++
++/* The operand at *OP_P without conversions between variants of one type, which
++   the front end adds around a product of operands with a typedef.  */
++
++static tree *
++skip_variant_conversions (tree *op_p)
++{
++  while (TREE_CODE (*op_p) == NOP_EXPR
++	 && (TYPE_MAIN_VARIANT (TREE_TYPE (*op_p))
++	     == TYPE_MAIN_VARIANT (TREE_TYPE (TREE_OPERAND (*op_p, 0)))))
++    op_p = &TREE_OPERAND (*op_p, 0);
++  return op_p;
++}
++
+ /* Do C-specific gimplification on *EXPR_P.  PRE_P and POST_P are as in
+    gimplify_expr.  */
+ 
+@@ -739,6 +762,73 @@ c_gimplify_expr (tree *expr_p, gimple_seq *pre_p ATTRIBUTE_UNUSED,
+ 	break;
+       }
+ 
++    case PLUS_EXPR:
++    case MINUS_EXPR:
++      {
++	tree type = TREE_TYPE (*expr_p);
++	/* For -ffp-contract=on, contract only while an expression is first
++	   gimplified: afterwards its boundaries are lost.  */
++	if (!SCALAR_FLOAT_TYPE_P (type)
++	    || flag_fp_contract_mode != FP_CONTRACT_ON
++	    || !cfun
++	    || (cfun->curr_properties & PROP_gimple_any)
++	    || !fma_supported_p (IFN_FMA, type))
++	  break;
++
++	bool neg_mul = false, neg_add = code == MINUS_EXPR;
++	tree *op0_p = skip_variant_conversions (&TREE_OPERAND (*expr_p, 0));
++	tree *op1_p = skip_variant_conversions (&TREE_OPERAND (*expr_p, 1));
++
++	/* Look for +-(x * y) +- z, swapping the operands if necessary.  */
++	if (TREE_CODE (*op0_p) != MULT_EXPR
++	    && !(TREE_CODE (*op0_p) == NEGATE_EXPR
++		 && TREE_CODE (*skip_variant_conversions
++			       (&TREE_OPERAND (*op0_p, 0))) == MULT_EXPR))
++	  {
++	    std::swap (op0_p, op1_p);
++	    std::swap (neg_mul, neg_add);
++	  }
++	if (TREE_CODE (*op0_p) == NEGATE_EXPR)
++	  {
++	    op0_p = skip_variant_conversions (&TREE_OPERAND (*op0_p, 0));
++	    neg_mul = !neg_mul;
++	  }
++	if (TREE_CODE (*op0_p) != MULT_EXPR)
++	  break;
++
++	auto_vec<tree, 3> ops (3);
++	ops.quick_push (TREE_OPERAND (*op0_p, 0));
++	ops.quick_push (TREE_OPERAND (*op0_p, 1));
++	ops.quick_push (*op1_p);
++
++	enum internal_fn ifn = IFN_FMA;
++	if (neg_mul)
++	  {
++	    if (fma_supported_p (IFN_FNMA, type))
++	      ifn = IFN_FNMA;
++	    else
++	      ops[0] = build1 (NEGATE_EXPR, type, ops[0]);
++	  }
++	if (neg_add)
++	  {
++	    enum internal_fn ifn2 = ifn == IFN_FMA ? IFN_FMS : IFN_FNMS;
++	    if (fma_supported_p (ifn2, type))
++	      ifn = ifn2;
++	    else
++	      ops[2] = build1 (NEGATE_EXPR, type, ops[2]);
++	  }
++	for (auto &&op : ops)
++	  if (gimplify_expr (&op, pre_p, post_p, is_gimple_val, fb_rvalue)
++	      == GS_ERROR)
++	    return GS_ERROR;
++
++	gcall *call = gimple_build_call_internal_vec (ifn, ops);
++	gimple_seq_add_stmt_without_update (pre_p, call);
++	*expr_p = create_tmp_var (type);
++	gimple_call_set_lhs (call, *expr_p);
++	return GS_ALL_DONE;
++      }
++
+     default:;
+     }
+ 
+diff --git a/gcc/c-family/c-opts.cc b/gcc/c-family/c-opts.cc
+index c68a2a274..4cb568e34 100644
+--- a/gcc/c-family/c-opts.cc
++++ b/gcc/c-family/c-opts.cc
+@@ -817,8 +817,7 @@ c_common_post_options (const char **pfilename)
+ 			     : EXCESS_PRECISION_FAST);
+ 
+   /* ISO C restricts floating-point expression contraction to within
+-     source-language expressions (-ffp-contract=on, currently an alias
+-     for -ffp-contract=off).  */
++     source-language expressions (-ffp-contract=on).  */
+   if (flag_iso
+       && !c_dialect_cxx ()
+       && (OPTION_SET_P (flag_fp_contract_mode)
+diff --git a/gcc/c/c-typeck.cc b/gcc/c/c-typeck.cc
+index a17879698..7d6b17ca6 100644
+--- a/gcc/c/c-typeck.cc
++++ b/gcc/c/c-typeck.cc
+@@ -6421,7 +6421,21 @@ build_modify_expr (location_t location, tree lhs, tree lhs_origtype,
+ 	     are preevaluated before the rest of the assignment expression's
+ 	     side-effects, because RHS could contain e.g. function calls
+ 	     that modify LHS.  */
+-	  if (TREE_SIDE_EFFECTS (rhs))
++	  if (TREE_SIDE_EFFECTS (rhs)
++	      && TREE_CODE (rhs) == MULT_EXPR
++	      && (modifycode == PLUS_EXPR || modifycode == MINUS_EXPR)
++	      && SCALAR_FLOAT_TYPE_P (TREE_TYPE (rhs))
++	      && flag_fp_contract_mode == FP_CONTRACT_ON)
++	    {
++	      /* Preevaluate the operands and not the product, so that the
++		 product can still be contracted with the addition.  */
++	      tree op0 = save_expr (TREE_OPERAND (rhs, 0));
++	      tree op1 = save_expr (TREE_OPERAND (rhs, 1));
++	      newrhs = build2_loc (EXPR_LOCATION (rhs), MULT_EXPR,
++				   TREE_TYPE (rhs), op0, op1);
++	      rhseval = build2 (COMPOUND_EXPR, TREE_TYPE (op1), op0, op1);
++	    }
++	  else if (TREE_SIDE_EFFECTS (rhs))
+ 	    {
+ 	      if (TREE_CODE (rhs) == EXCESS_PRECISION_EXPR)
+ 		newrhs = save_expr (TREE_OPERAND (rhs, 0));
+diff --git a/gcc/common.opt b/gcc/common.opt
+index 862c474d3..bc436bf70 100644
+--- a/gcc/common.opt
++++ b/gcc/common.opt
+@@ -1662,9 +1662,8 @@ Name(fp_contract_mode) Type(enum fp_contract_mode) UnknownError(unknown floating
+ EnumValue
+ Enum(fp_contract_mode) String(off) Value(FP_CONTRACT_OFF)
+ 
+-; Not implemented, fall back to conservative FP_CONTRACT_OFF.
+ EnumValue
+-Enum(fp_contract_mode) String(on) Value(FP_CONTRACT_OFF)
++Enum(fp_contract_mode) String(on) Value(FP_CONTRACT_ON)
+ 
+ EnumValue
+ Enum(fp_contract_mode) String(fast) Value(FP_CONTRACT_FAST)
 diff --git a/gcc/config.gcc b/gcc/config.gcc
 index 648b3dc21..650d65fe2 100644
 --- a/gcc/config.gcc
@@ -694,6 +865,22 @@ index 09082e8cc..96cccce56 100644
       emul_name="-melf64ppc"
        ;;
       *le-*-freebsd*)
+diff --git a/gcc/doc/invoke.texi b/gcc/doc/invoke.texi
+index de40f62e2..6018f74cf 100644
+--- a/gcc/doc/invoke.texi
++++ b/gcc/doc/invoke.texi
+@@ -11978,8 +11978,9 @@ This option is enabled by default at optimization levels @option{-O1},
+ such as forming of fused multiply-add operations if the target has
+ native support for them.
+ @option{-ffp-contract=on} enables floating-point expression contraction
+-if allowed by the language standard.  This is currently not implemented
+-and treated equal to @option{-ffp-contract=off}.
++if allowed by the language standard.  This is implemented for C and C++,
++where it enables contraction within one expression, but not across
++different statements.
+ 
+ The default is @option{-ffp-contract=fast}.
+ 
 diff --git a/gcc/system.h b/gcc/system.h
 index cf45db3f9..10f051dcf 100644
 --- a/gcc/system.h
@@ -758,6 +945,19 @@ index cf45db3f9..10f051dcf 100644
  /* Some of glibc's string inlines cause warnings.  Plus we'd rather
     rely on (and therefore test) GCC's string builtins.  */
  #define __NO_STRING_INLINES
+diff --git a/gcc/tree-ssa-math-opts.cc b/gcc/tree-ssa-math-opts.cc
+index 15eed3e96..bd8194bf3 100644
+--- a/gcc/tree-ssa-math-opts.cc
++++ b/gcc/tree-ssa-math-opts.cc
+@@ -3320,7 +3320,7 @@ convert_mult_to_fma (gimple *mul_stmt, tree op1, tree op2,
+   imm_use_iterator imm_iter;
+ 
+   if (FLOAT_TYPE_P (type)
+-      && flag_fp_contract_mode == FP_CONTRACT_OFF)
++      && flag_fp_contract_mode != FP_CONTRACT_FAST)
+     return false;
+ 
+   /* We don't want to do bitfield reduction ops.  */
 diff --git a/libcody/client.cc b/libcody/client.cc
 index ae69d190c..147fecdbe 100644
 --- a/libcody/client.cc
